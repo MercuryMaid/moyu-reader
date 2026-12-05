@@ -1,0 +1,20 @@
+# Normalize line endings so a Windows checkout and a macOS checkout of the
+# same commit do not produce spurious diffs.
+* text=auto
+
+# Batch files must keep CRLF on Windows.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell scripts must keep LF.
+*.sh text eol=lf
+
+# Never touch binaries.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.otf binary
+*.ttf binary
+*.jar binary
+*.apk binary

@@ -84,41 +84,53 @@ class ChapterScanner {
       r'大结局|大結局|完结|完結|附录|附錄|作者的话|作者的話|正文完结|序)'
       r'(?:[ \t　:：、.．\-—_·]+.{0,40})?$',
     ),
-    RegExp(r'^(?:Chapter|CHAPTER|chapter)[ \t]+[0-9IVXLCivxlc]{1,8}(?:[ \t.:：\-—]+.{0,40})?$'),
-    RegExp(r'^(?:Prologue|Epilogue|PART|Part)[ \t]+[0-9IVXLC]{1,8}(?:[ \t.:：\-—]+.{0,40})?$'),
+    RegExp(
+        r'^(?:Chapter|CHAPTER|chapter)[ \t]+[0-9IVXLCivxlc]{1,8}(?:[ \t.:：\-—]+.{0,40})?$'),
+    RegExp(
+        r'^(?:Prologue|Epilogue|PART|Part)[ \t]+[0-9IVXLC]{1,8}(?:[ \t.:：\-—]+.{0,40})?$'),
   ];
 
   final List<_Heading> _headings = [];
-  final BytesBuilder _line = BytesBuilder(copy: false);
+  final _line = <int>[];
   int _lineStart = 0;
+  int _scanned = 0;
   bool _finished = false;
+  int? _half;
 
-  /// Absolute byte offset just past the last byte fed in.
-  int get scannedBytes => _lineStart + _line.length;
+  int get scannedBytes => _scanned;
 
   void addBytes(Uint8List chunk, int absoluteOffset) {
-    assert(!_finished, 'ChapterScanner cannot be reused');
-    var i = 0;
-    while (i < chunk.length) {
-      final newline = chunk.indexOf(0x0A, i);
-      if (newline < 0) {
-        _line.add(Uint8List.sublistView(chunk, i));
-        break;
+    assert(!_finished);
+    final wide =
+        encoding == TextEncoding.utf16le || encoding == TextEncoding.utf16be;
+    final little = encoding == TextEncoding.utf16le;
+    for (var i = 0; i < chunk.length; i++) {
+      final b = chunk[i];
+      final first = _half;
+      if (wide && first == null) {
+        _half = b;
+        continue;
       }
-      _line.add(Uint8List.sublistView(chunk, i, newline));
-      _consumeLine(_line.toBytes(), absoluteOffset + newline);
-      _line.clear();
-      _lineStart = absoluteOffset + newline + 1;
-      i = newline + 1;
+      _half = null;
+      final newline = wide
+          ? (little ? first == 10 && b == 0 : first == 0 && b == 10)
+          : b == 10;
+      if (newline) {
+        _consumeLine(Uint8List.fromList(_line), absoluteOffset + i);
+        _line.clear();
+        _lineStart = absoluteOffset + i + 1;
+      } else if (_line.length <= maxHeadingBytes) {
+        // Never accumulate an entire book if it contains no line breaks.
+        if (first != null) _line.add(first);
+        _line.add(b);
+      }
     }
+    _scanned = absoluteOffset + chunk.length;
   }
 
   void _consumeLine(Uint8List raw, int newlineOffset) {
-    var length = raw.length;
-    if (length > 0 && raw[length - 1] == 0x0D) length--;
-    if (length < 4 || length > maxHeadingBytes) return;
-    final line = Uint8List.sublistView(raw, 0, length);
-    final rawText = decodeBytes(line, encoding, stripBom: false);
+    if (raw.length < 2 || raw.length > maxHeadingBytes) return;
+    final rawText = decodeBytes(raw, encoding);
     // Body paragraphs in Chinese novels are indented with ideographic spaces;
     // headings rarely are, so this keeps prose out of the table of contents.
     if (rawText.startsWith('\u3000\u3000')) return;
@@ -142,7 +154,20 @@ class ChapterScanner {
   }
 
   static const List<String> _sentenceMarks = [
-    '。', '，', '；', '！', '？', '…', '“', '”', '‘', '’', '「', '」', '《', '》',
+    '。',
+    '，',
+    '；',
+    '！',
+    '？',
+    '…',
+    '“',
+    '”',
+    '‘',
+    '’',
+    '「',
+    '」',
+    '《',
+    '》',
   ];
 
   String _normalise(String raw) => raw
@@ -156,7 +181,7 @@ class ChapterScanner {
     _finished = true;
     // A last line without a trailing newline may itself be a heading.
     if (_line.isNotEmpty) {
-      final raw = _line.toBytes();
+      final raw = Uint8List.fromList(_line);
       _consumeLine(raw, fileLength);
       _line.clear();
     }
@@ -184,7 +209,9 @@ class ChapterScanner {
       }
     }
     if (kept.isEmpty) {
-      return [Chapter(index: 0, title: '正文', byteStart: 0, byteEnd: fileLength)];
+      return [
+        Chapter(index: 0, title: '正文', byteStart: 0, byteEnd: fileLength)
+      ];
     }
 
     final chapters = <Chapter>[];
@@ -201,8 +228,7 @@ class ChapterScanner {
     }
     for (var i = 0; i < kept.length; i++) {
       final heading = kept[i];
-      final end =
-          i + 1 < kept.length ? kept[i + 1].lineStart : fileLength;
+      final end = i + 1 < kept.length ? kept[i + 1].lineStart : fileLength;
       if (end <= heading.contentStart) continue;
       chapters.add(Chapter(
         index: chapters.length,
@@ -212,7 +238,9 @@ class ChapterScanner {
       ));
     }
     if (chapters.isEmpty) {
-      return [Chapter(index: 0, title: '正文', byteStart: 0, byteEnd: fileLength)];
+      return [
+        Chapter(index: 0, title: '正文', byteStart: 0, byteEnd: fileLength)
+      ];
     }
     return chapters;
   }

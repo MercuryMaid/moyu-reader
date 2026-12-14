@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'chapter.dart';
@@ -15,8 +16,7 @@ class BookFile {
   RandomAccessFile? _handle;
   int? _length;
 
-  Future<int> get length async =>
-      _length ??= await File(path).length();
+  Future<int> get length async => _length ??= await File(path).length();
 
   Future<RandomAccessFile> _open() async {
     final existing = _handle;
@@ -59,6 +59,16 @@ class BookFile {
     int chunkSize = 256 * 1024,
   }) async {
     final total = await length;
+    if (total >= 1024 * 1024) {
+      final port = ReceivePort();
+      port.listen((v) => onProgress?.call(v as double));
+      try {
+        return await _scanLarge(
+            path, encoding, total, chunkSize, port.sendPort);
+      } finally {
+        port.close();
+      }
+    }
     final scanner = ChapterScanner(encoding: encoding);
     var offset = 0;
     while (offset < total) {
@@ -77,3 +87,24 @@ class BookFile {
     await handle?.close();
   }
 }
+
+// Keep file handles and UI callbacks out of the isolate capture.
+Future<List<Chapter>> _scanLarge(String path, TextEncoding encoding, int total,
+        int size, SendPort progress) =>
+    Isolate.run(() {
+      final f = File(path).openSync();
+      try {
+        final scanner = ChapterScanner(encoding: encoding);
+        var pos = 0;
+        while (pos < total) {
+          final bytes = f.readSync(size);
+          if (bytes.isEmpty) throw const FileSystemException('书籍读取中断');
+          scanner.addBytes(bytes, pos);
+          pos += bytes.length;
+          progress.send(pos / total);
+        }
+        return scanner.finish(total);
+      } finally {
+        f.closeSync();
+      }
+    });

@@ -9,6 +9,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * Native side of the reader.
@@ -28,7 +29,14 @@ class MainActivity : FlutterActivity() {
 
     private var channel: MethodChannel? = null
     private var pendingPickerResult: MethodChannel.Result? = null
-    private var pendingOpen: Map<String, String>? = null
+    private val incoming = ArrayDeque<Map<String, String>>()
+    private val copies = Executors.newSingleThreadExecutor()
+    private var listening = false
+
+    override fun onDestroy() {
+        copies.shutdown()
+        super.onDestroy()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -48,9 +56,16 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "pendingFile" -> {
-                    val file = pendingOpen
-                    pendingOpen = null
-                    result.success(file)
+                    listening = true
+                    result.success(incoming.removeFirstOrNull())
+                }
+
+                "brightness" -> {
+                    val level = (call.arguments as? Number)?.toFloat() ?: -1f
+                    window.attributes = window.attributes.apply {
+                        screenBrightness = if (level < 0) -1f else level.coerceIn(0.03f, 1f)
+                    }
+                    result.success(null)
                 }
 
                 "setKeepScreenOn" -> {
@@ -69,14 +84,14 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // Cold start via "open with": copy now so Dart finds it when it asks.
-        captureIntent(intent, notify = false)
+        // Queue cold-start files until Dart registers its listener.
+        captureIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        captureIntent(intent, notify = true)
+        captureIntent(intent)
     }
 
     // ---------------------------------------------------------------------
@@ -107,12 +122,7 @@ class MainActivity : FlutterActivity() {
             pendingPickerResult = null
             val uri = data?.data
             if (resultCode == Activity.RESULT_OK && uri != null) {
-                try {
-                    val imported = importUri(uri)
-                    result?.success(imported)
-                } catch (error: Exception) {
-                    result?.error("import_failed", error.message ?: "无法读取所选文件", null)
-                }
+                copyAsync(uri, result)
             } else {
                 result?.success(null)
             }
@@ -125,7 +135,7 @@ class MainActivity : FlutterActivity() {
     // "open with" / share
     // ---------------------------------------------------------------------
 
-    private fun captureIntent(intent: Intent?, notify: Boolean) {
+    private fun captureIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action ?: return
         if (action != Intent.ACTION_VIEW && action != Intent.ACTION_SEND) return
@@ -138,16 +148,24 @@ class MainActivity : FlutterActivity() {
         }
         if (uri == null) return
 
-        val imported = try {
-            importUri(uri)
-        } catch (error: Exception) {
-            null
-        } ?: return
+        copyAsync(uri, null)
+    }
 
-        if (notify) {
-            channel?.invokeMethod("fileOpened", imported)
-        } else {
-            pendingOpen = imported
+    private fun copyAsync(uri: Uri, result: MethodChannel.Result?) {
+        copies.execute {
+            try {
+                val imported = importUri(uri)
+                runOnUiThread {
+                    if (result != null) result.success(imported)
+                    else if (listening) channel?.invokeMethod("fileOpened", imported)
+                    else incoming.addLast(imported)
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    if (result != null) result.error("import_failed", error.message, null)
+                    else android.widget.Toast.makeText(this, "导入失败，请重新选择文件", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -166,13 +184,14 @@ class MainActivity : FlutterActivity() {
         val rawName = queryDisplayName(uri) ?: "book_${System.currentTimeMillis()}.txt"
         val displayName = sanitize(rawName)
         val target = uniqueFile(booksDir(), displayName)
-        resolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
-        } ?: throw IllegalStateException("打不开这个文件：$uri")
-
-        if (target.length() == 0L) {
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+            } ?: throw IllegalStateException("无法读取所选文件")
+            if (target.length() == 0L) throw IllegalStateException("文件是空的")
+        } catch (error: Exception) {
             target.delete()
-            throw IllegalStateException("文件是空的")
+            throw error
         }
         return mapOf(
             "path" to target.absolutePath,

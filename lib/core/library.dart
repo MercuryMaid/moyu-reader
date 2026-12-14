@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import 'chapter.dart';
+import 'document.dart';
 import 'encoding.dart';
 import 'models.dart';
 import 'text_store.dart';
@@ -51,32 +54,21 @@ class Library extends ChangeNotifier {
   Future<void> load() async {
     await Directory(root).create(recursive: true);
     await Directory(_indexDir).create(recursive: true);
-    try {
-      final file = File(_libraryPath);
-      if (await file.exists()) {
-        final data = jsonDecode(await file.readAsString());
-        if (data is Map<String, dynamic>) {
-          final raw = data['books'];
-          if (raw is List) {
-            for (final item in raw) {
-              if (item is Map<String, dynamic>) {
-                try {
-                  _books.add(Book.fromJson(item));
-                } catch (_) {
-                  // Skip an unreadable entry rather than losing the shelf.
-                }
-              }
-            }
-          }
-        }
+    final shelf = _readJson(_libraryPath, 'books');
+    for (final item in (shelf?['books'] as List? ?? const [])) {
+      try {
+        _books.add(Book.fromJson(item as Map<String, dynamic>));
+      } catch (error) {
+        debugPrint('Invalid book: $error');
       }
-      final settingsFile = File(_settingsPath);
-      if (await settingsFile.exists()) {
-        final data = jsonDecode(await settingsFile.readAsString());
-        if (data is Map<String, dynamic>) settings = ReaderSettings.fromJson(data);
+    }
+    final prefs = _readJson(_settingsPath, 'fontSize');
+    if (prefs != null) {
+      try {
+        settings = ReaderSettings.fromJson(prefs);
+      } catch (error) {
+        debugPrint('Invalid settings: $error');
       }
-    } catch (error) {
-      debugPrint('Library.load failed: $error');
     }
     _dropMissingFiles();
     _loaded = true;
@@ -107,11 +99,15 @@ class Library extends ChangeNotifier {
   }) async {
     final file = File(path);
     final size = await file.length();
+    if (size == 0) throw const FormatException('文件为空');
     final id = await _fingerprint(file, size);
-
     Book? existing;
     for (final candidate in _books) {
-      if (candidate.id == id) {
+      if (candidate.sizeBytes != size) continue;
+      // Legacy IDs use a short prefix hash. Preserve those IDs and their indexes.
+      if (candidate.id == id ||
+          (!candidate.id.startsWith('sha256-') &&
+              await _fingerprint(File(candidate.path), size) == id)) {
         existing = candidate;
         break;
       }
@@ -146,7 +142,7 @@ class Library extends ChangeNotifier {
         chapterCount: chapters.length,
         importedAt: DateTime.now().millisecondsSinceEpoch,
       );
-      await _writeIndex(book.id, chapters);
+      await _writeIndex(book.id, chapters, book.encoding);
       _books.add(book);
       onProgress?.call(1);
       _persistNow();
@@ -158,18 +154,8 @@ class Library extends ChangeNotifier {
   }
 
   Future<String> _fingerprint(File file, int size) async {
-    final raf = await file.open();
-    try {
-      final head = await raf.read(size < 64 * 1024 ? size : 64 * 1024);
-      var hash = 0xcbf29ce484222325;
-      for (final byte in head) {
-        hash ^= byte;
-        hash = (hash * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF;
-      }
-      return '$size-${hash.toRadixString(16)}';
-    } finally {
-      await raf.close();
-    }
+    final digest = await Isolate.run(() => sha256.bind(file.openRead()).first);
+    return 'sha256-$size-$digest';
   }
 
   // -------------------------------------------------------------------------
@@ -178,12 +164,16 @@ class Library extends ChangeNotifier {
 
   String _indexPath(String id) => p.join(_indexDir, '$id.json');
 
-  Future<void> _writeIndex(String id, List<Chapter> chapters) async {
+  Future<void> _writeIndex(
+      String id, List<Chapter> chapters, TextEncoding encoding) async {
     final payload = {
-      'v': 1,
+      'v': 2,
+      'encoding': encoding.name,
       'chapters': [for (final c in chapters) c.toJson()],
     };
-    await File(_indexPath(id)).writeAsString(jsonEncode(payload));
+    final tmp =
+        await File('${_indexPath(id)}.tmp').writeAsString(jsonEncode(payload));
+    await tmp.rename(_indexPath(id));
   }
 
   /// Chapter list for [book], rescanning the file if the index is missing.
@@ -192,6 +182,12 @@ class Library extends ChangeNotifier {
     if (await file.exists()) {
       try {
         final data = jsonDecode(await file.readAsString());
+        if (data['encoding'] != null && data['encoding'] != book.encoding.name)
+          throw const FormatException('Stale encoding');
+        if (data['v'] != 2 &&
+            (book.encoding == TextEncoding.utf16le ||
+                book.encoding == TextEncoding.utf16be))
+          throw const FormatException('Reindex UTF16');
         final raw = (data as Map<String, dynamic>)['chapters'] as List;
         final list = <Chapter>[];
         for (var i = 0; i < raw.length; i++) {
@@ -205,7 +201,7 @@ class Library extends ChangeNotifier {
     final bookFile = BookFile(book.path);
     try {
       final chapters = await bookFile.scanChapters(encoding: book.encoding);
-      await _writeIndex(book.id, chapters);
+      await _writeIndex(book.id, chapters, book.encoding);
       book.chapterCount = chapters.length;
       _persistNow();
       return chapters;
@@ -215,22 +211,41 @@ class Library extends ChangeNotifier {
   }
 
   /// Re-reads the file with a different encoding and rebuilds the index.
-  Future<List<Chapter>> changeEncoding(Book book, TextEncoding encoding) async {
-    if (book.encoding == encoding) return chapters(book);
-    book.encoding = encoding;
-    book.encodingNote = null;
-    final bookFile = BookFile(book.path);
+  Future<Document> changeEncoding(
+      Book book, Document old, TextEncoding encoding) async {
+    if (book.encoding == encoding) return old;
+    final file = BookFile(book.path);
     try {
-      final chapters = await bookFile.scanChapters(encoding: encoding);
-      await _writeIndex(book.id, chapters);
+      final chapters = await file.scanChapters(encoding: encoding);
+      if (chapters.isEmpty) throw const FormatException('没有可读正文');
+      final doc = await Document.open(book.path, encoding, chapters);
+      // Prepare every location before committing the new encoding and index.
+      Future<ReadingMark> remap(ReadingMark mark) async {
+        final target = await old.byteAt(mark);
+        return doc.atByte(target, mark.preview);
+      }
+
+      final position =
+          await remap(ReadingMark(book.chapterIndex, book.charOffset, ''));
+      final marks = [for (final m in book.marks) await remap(m)];
+      final history = [for (final m in book.history) await remap(m)];
+      await _writeIndex(book.id, chapters, encoding);
+      book.encoding = encoding;
+      book.encodingNote = null;
       book.chapterCount = chapters.length;
-      book.chapterIndex = book.chapterIndex.clamp(0, chapters.length - 1).toInt();
-      book.charOffset = 0;
+      book.chapterIndex = position.chapter;
+      book.charOffset = position.offset;
+      book.marks
+        ..clear()
+        ..addAll(marks);
+      book.history
+        ..clear()
+        ..addAll(history);
       _persistNow();
       notifyListeners();
-      return chapters;
+      return doc;
     } finally {
-      await bookFile.close();
+      await file.close();
     }
   }
 
@@ -248,7 +263,7 @@ class Library extends ChangeNotifier {
     book.charOffset = charOffset;
     book.percent = percent.clamp(0, 1).toDouble();
     book.lastOpenedAt = DateTime.now().millisecondsSinceEpoch;
-    if (book.percent >= 0.999) book.finished = true;
+    if (book.percent >= 1) book.finished = true;
     _schedulePersist();
   }
 
@@ -284,6 +299,45 @@ class Library extends ChangeNotifier {
     _persistTimer = Timer(const Duration(milliseconds: 400), _persistNow);
   }
 
+  static Map<String, dynamic>? _readJson(String path, String key) {
+    for (final suffix in ['', '.bak']) {
+      try {
+        final f = File('$path$suffix');
+        if (!f.existsSync()) continue;
+        final map = jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;
+        if (key == 'books' ? map[key] is List : map[key] is num) return map;
+      } catch (error) {
+        debugPrint('Cannot load $path$suffix: $error');
+      }
+    }
+    return null;
+  }
+
+  final _lastSaved = <String, String>{};
+  void _replace(String path, String value) {
+    if (_lastSaved[path] == value) return;
+    final temp = File('$path.tmp');
+    temp.writeAsStringSync(value, flush: true);
+    final current = File(path);
+    if (current.existsSync()) {
+      try {
+        final old = jsonDecode(current.readAsStringSync());
+        if (old is Map &&
+            (path == _libraryPath
+                ? old['books'] is List
+                : old['fontSize'] is num)) {
+          current.copySync('$path.bak.tmp').renameSync('$path.bak');
+        }
+      } on FormatException {/* Keep the last good backup. */}
+    } else {
+      temp.copySync('$path.bak');
+    }
+    temp.renameSync(path);
+    _lastSaved[path] = value;
+  }
+
+  void flush() => _persistNow();
+
   void _persistNow() {
     _persistTimer?.cancel();
     _persistTimer = null;
@@ -292,8 +346,8 @@ class Library extends ChangeNotifier {
         'v': 1,
         'books': [for (final b in _books) b.toJson()],
       };
-      File(_libraryPath).writeAsStringSync(jsonEncode(payload));
-      File(_settingsPath).writeAsStringSync(jsonEncode(settings.toJson()));
+      _replace(_libraryPath, jsonEncode(payload));
+      _replace(_settingsPath, jsonEncode(settings.toJson()));
     } catch (error) {
       debugPrint('Library.persist failed: $error');
     }
@@ -301,7 +355,7 @@ class Library extends ChangeNotifier {
 
   @override
   void dispose() {
-    _persistTimer?.cancel();
+    if (_persistTimer != null) flush();
     super.dispose();
   }
 }
@@ -332,7 +386,8 @@ class Library extends ChangeNotifier {
   }
 
   // [作者] 书名
-  final bracketed = RegExp(r'^\s*[\[【]([^\]】]{1,40})[\]】]\s*(.+)$').firstMatch(name);
+  final bracketed =
+      RegExp(r'^\s*[\[【]([^\]】]{1,40})[\]】]\s*(.+)$').firstMatch(name);
   if (bracketed != null) {
     final author = clean(bracketed.group(1)!);
     final title = clean(bracketed.group(2)!);
@@ -340,7 +395,8 @@ class Library extends ChangeNotifier {
   }
 
   // 书名 - 作者
-  final dashed = RegExp(r'^(.{1,80}?)\s*[-–—_]{1,2}\s*(.{1,40})$').firstMatch(name);
+  final dashed =
+      RegExp(r'^(.{1,80}?)\s*[-–—_]{1,2}\s*(.{1,40})$').firstMatch(name);
   if (dashed != null) {
     final title = clean(dashed.group(1)!);
     final author = clean(dashed.group(2)!);
@@ -350,7 +406,8 @@ class Library extends ChangeNotifier {
   }
 
   // 书名（作者）
-  final paren = RegExp(r'^(.{1,80}?)\s*[（(]([^)）]{1,30})[)）]\s*$').firstMatch(name);
+  final paren =
+      RegExp(r'^(.{1,80}?)\s*[（(]([^)）]{1,30})[)）]\s*$').firstMatch(name);
   if (paren != null) {
     final title = clean(paren.group(1)!);
     final author = clean(paren.group(2)!);

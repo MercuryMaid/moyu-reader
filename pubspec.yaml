@@ -1,7 +1,7 @@
 name: moyu_reader
 description: 本地 TXT 小说阅读器（Android / iOS）
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -10,6 +10,8 @@ dependencies:
   flutter:
     sdk: flutter
   path: ^1.9.0
+  crypto: ^3.0.7
+  material_ui: ^1.12.0
 
 dev_dependencies:
   flutter_test:

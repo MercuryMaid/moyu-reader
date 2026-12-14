@@ -5,15 +5,13 @@
 //
 // Output: preview/*.png (1080x1920, i.e. a 360x640 logical screen at 3x).
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moyu_reader/core/library.dart';
-import 'package:moyu_reader/core/models.dart';
 import 'package:moyu_reader/ui/reader_page.dart';
 import 'package:moyu_reader/ui/shelf_page.dart';
 
@@ -22,7 +20,8 @@ const Map<String, String> fonts = {
   'SerifSC': r'C:\Windows\Fonts\NotoSerifSC-VF.ttf',
   'SansSC': r'C:\Windows\Fonts\SourceHanSansSC-Medium.ttf',
   // In a widget test icons render as empty boxes unless this is loaded.
-  'MaterialIcons': r'D:\flutter\bin\cache\artifacts\material_fonts\materialicons-regular.otf',
+  'MaterialIcons':
+      r'D:\flutter\bin\cache\artifacts\material_fonts\materialicons-regular.otf',
 };
 
 const String outDir = 'preview';
@@ -62,9 +61,11 @@ Future<Library> buildLibrary() async {
   return library;
 }
 
-Future<void> settle(WidgetTester tester, {int rounds = 40, bool Function()? until}) async {
+Future<void> settle(WidgetTester tester,
+    {int rounds = 40, bool Function()? until}) async {
   for (var i = 0; i < rounds; i++) {
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
     await tester.pump();
     if (until != null && until()) return;
   }
@@ -76,7 +77,8 @@ String longestText(WidgetTester tester) => tester
     .reduce((a, b) => a.length >= b.length ? a : b);
 
 Future<void> shoot(WidgetTester tester, GlobalKey key, String name) async {
-  final boundary = key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  final boundary =
+      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
   late Uint8List? png;
   await tester.runAsync(() async {
     final image = await boundary.toImage(pixelRatio: 3);
@@ -131,7 +133,10 @@ void main() {
     });
     await tester.pumpWidget(RepaintBoundary(
       key: shelfKey,
-      child: MaterialApp(debugShowCheckedModeBanner: false, theme: theme(), home: ShelfPage(library: emptyLibrary)),
+      child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: theme(),
+          home: ShelfPage(library: emptyLibrary)),
     ));
     await settle(tester);
     await shoot(tester, shelfKey, '1-书架-空');
@@ -139,7 +144,10 @@ void main() {
     // 2. shelf with three books
     await tester.pumpWidget(RepaintBoundary(
       key: shelfKey,
-      child: MaterialApp(debugShowCheckedModeBanner: false, theme: theme(), home: ShelfPage(library: library)),
+      child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: theme(),
+          home: ShelfPage(library: library)),
     ));
     await settle(tester, until: () => find.text('雾中山').evaluate().isNotEmpty);
     await shoot(tester, shelfKey, '2-书架-三本书');
@@ -151,15 +159,39 @@ void main() {
     final readerKey = GlobalKey();
     await tester.pumpWidget(RepaintBoundary(
       key: readerKey,
-      child: MaterialApp(debugShowCheckedModeBanner: false, theme: theme(), home: ReaderPage(book: book, library: library)),
+      child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: theme(),
+          home: ReaderPage(book: book, library: library)),
     ));
-    await settle(tester, until: () => longestText(tester).length > 40);
+    await settle(tester, until: () => find.text('正在排版…').evaluate().isEmpty);
     await shoot(tester, readerKey, '3-阅读页');
 
     // 4. reader menu open
     await tester.tapAt(const Offset(180, 300));
     await tester.pump();
     await shoot(tester, readerKey, '4-阅读菜单');
+
+    await tester.tap(find.text('连续滚动'));
+    await tester.pump();
+    await settle(tester, rounds: 15);
+    final flow = tester
+        .widget<CustomScrollView>(find.byKey(const ValueKey('continuous')));
+    // Show the transition between two real chapters.
+    final body = tester.widgetList<RichText>(find.byType(RichText)).firstWhere(
+        (t) =>
+            t.text.toPlainText().length > 120 &&
+            tester.getTopLeft(find.byWidget(t)).dy >= 0);
+    final bottom = tester.getBottomLeft(find.byWidget(body)).dy;
+    flow.controller!.jumpTo(bottom - 240);
+    await tester.pumpAndSettle();
+    await shoot(tester, readerKey, '8-连续滚动');
+    await tester.tapAt(const Offset(180, 300));
+    await tester.pump();
+    await tester.tap(find.text('左右翻页'));
+    await settle(tester, rounds: 10);
+    await tester.tapAt(const Offset(180, 300));
+    await tester.pump();
 
     // 5. table of contents
     await tester.tap(find.text('目录'));
@@ -177,9 +209,12 @@ void main() {
     nightBook.charOffset = 0;
     await tester.pumpWidget(RepaintBoundary(
       key: nightKey,
-      child: MaterialApp(debugShowCheckedModeBanner: false, theme: theme(), home: ReaderPage(book: nightBook, library: library)),
+      child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: theme(),
+          home: ReaderPage(book: nightBook, library: library)),
     ));
-    await settle(tester, until: () => longestText(tester).length > 40);
+    await settle(tester, until: () => find.text('正在排版…').evaluate().isEmpty);
     await shoot(tester, nightKey, '6-夜间主题');
 
     // 7. encoding picker

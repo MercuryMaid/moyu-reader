@@ -12,7 +12,8 @@ class NativeBridge {
   static const MethodChannel _channel = MethodChannel('moyu/reader');
 
   /// Fires when the app is handed a file from outside (warm start).
-  static final ValueNotifier<String?> incomingFile = ValueNotifier<String?>(null);
+  static final ValueNotifier<String?> incomingFile =
+      ValueNotifier<String?>(null);
 
   static void initialise() {
     _channel.setMethodCallHandler((call) async {
@@ -39,8 +40,8 @@ class NativeBridge {
     } catch (error) {
       debugPrint('booksDirectory failed: $error');
     }
-    final fallback =
-        Directory('${Directory.systemTemp.path}${Platform.pathSeparator}moyu_books');
+    final fallback = Directory(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}moyu_books');
     await fallback.create(recursive: true);
     return fallback.path;
   }
@@ -56,8 +57,7 @@ class NativeBridge {
     } on MissingPluginException {
       return null;
     } catch (error) {
-      debugPrint('pickAndImport failed: $error');
-      return null;
+      rethrow;
     }
   }
 
@@ -72,6 +72,16 @@ class NativeBridge {
       return null;
     } catch (_) {
       return null;
+    }
+  }
+
+  static Future<void> brightness(double value) async {
+    try {
+      await _channel.invokeMethod<void>('brightness', value);
+    } on MissingPluginException {
+      return;
+    } on PlatformException catch (e) {
+      debugPrint('brightness: $e');
     }
   }
 

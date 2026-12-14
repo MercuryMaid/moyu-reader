@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moyu_reader/core/library.dart';
 import 'package:moyu_reader/core/models.dart';
@@ -95,7 +95,8 @@ void main() {
     );
     await settle(tester, until: () => pageRendered(tester));
 
-    expect(tester.takeException(), isNull, reason: 'reader must render cleanly');
+    expect(tester.takeException(), isNull,
+        reason: 'reader must render cleanly');
 
     final first = pageCounter(tester);
     expect(first, startsWith('1/'), reason: 'starts on the first page');
@@ -186,6 +187,25 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('测试书'), findsOneWidget);
     expect(find.textContaining('章'), findsWidgets);
+    expect(find.byTooltip('排序'), findsOneWidget);
+    await tester.tap(find.byTooltip('搜索书架'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '不存在');
+    await tester.pump();
+    expect(find.text('没有找到匹配的书'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '测试');
+    await tester.pump();
+    expect(find.text('测试书'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭搜索'));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('测试书'));
+    await tester.pumpAndSettle();
+    expect(
+        find.descendant(
+            of: find.byType(AlertDialog), matching: find.byType(IconButton)),
+        findsNothing);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
 
     await teardown(tester, [dir]);
   });

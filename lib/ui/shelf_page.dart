@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/library.dart';
 import '../core/models.dart';
@@ -15,6 +15,10 @@ class ShelfPage extends StatefulWidget {
 }
 
 class _ShelfPageState extends State<ShelfPage> {
+  final _queue = <String>[];
+  String _filter = '';
+  bool _searching = false;
+  int _sort = 0;
   bool _importing = false;
   double _progress = 0;
   String _stage = '';
@@ -40,19 +44,28 @@ class _ShelfPageState extends State<ShelfPage> {
   }
 
   Future<void> _checkPendingFile() async {
-    final path = await NativeBridge.takePendingFile();
-    if (path != null) await _importPath(path);
+    while (mounted) {
+      final path = await NativeBridge.takePendingFile();
+      if (!mounted || path == null) return;
+      await _importPath(path);
+    }
   }
 
   Future<void> _pickAndImport() async {
     if (_importing) return;
-    final path = await NativeBridge.pickAndImport();
-    if (path == null) return;
-    await _importPath(path);
+    try {
+      final path = await NativeBridge.pickAndImport();
+      if (mounted && path != null) await _importPath(path);
+    } catch (error) {
+      if (mounted) _toast('导入失败，请检查文件是否可读');
+    }
   }
 
   Future<void> _importPath(String path) async {
-    if (_importing) return;
+    if (_importing) {
+      _queue.add(path);
+      return;
+    }
     setState(() {
       _importing = true;
       _progress = 0;
@@ -76,7 +89,10 @@ class _ShelfPageState extends State<ShelfPage> {
     } catch (error) {
       if (mounted) _toast('导入失败：$error');
     } finally {
-      if (mounted) setState(() => _importing = false);
+      if (mounted) {
+        setState(() => _importing = false);
+        if (_queue.isNotEmpty) await _importPath(_queue.removeAt(0));
+      }
     }
   }
 
@@ -100,7 +116,7 @@ class _ShelfPageState extends State<ShelfPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('移出书架'),
-        content: Text('删除《${book.title}》及其阅读进度？原文件会被一起删掉。'),
+        content: Text('删除《${book.title}》及其阅读进度？仅删除应用内副本，保留手机上的源文件。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -124,9 +140,34 @@ class _ShelfPageState extends State<ShelfPage> {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('书架'),
+        title: _searching
+            ? TextField(
+                autofocus: true,
+                decoration: const InputDecoration(
+                    hintText: '书名或作者', border: InputBorder.none),
+                onChanged: (s) =>
+                    setState(() => _filter = s.trim().toLowerCase()))
+            : const Text('书架'),
         centerTitle: false,
         actions: [
+          IconButton(
+              tooltip: _searching ? '关闭搜索' : '搜索书架',
+              onPressed: () => setState(() {
+                    _searching = !_searching;
+                    _filter = '';
+                  }),
+              icon: Icon(_searching ? Icons.close : Icons.search)),
+          if (!_searching)
+            PopupMenuButton<int>(
+                tooltip: '排序',
+                initialValue: _sort,
+                icon: const Icon(Icons.sort),
+                onSelected: (v) => setState(() => _sort = v),
+                itemBuilder: (_) => const [
+                      PopupMenuItem(value: 0, child: Text('最近阅读')),
+                      PopupMenuItem(value: 1, child: Text('最近导入')),
+                      PopupMenuItem(value: 2, child: Text('按书名')),
+                    ]),
           IconButton(
             tooltip: '导入 TXT',
             onPressed: _importing ? null : _pickAndImport,
@@ -150,6 +191,15 @@ class _ShelfPageState extends State<ShelfPage> {
               builder: (context, _) {
                 final books = widget.library.sorted;
                 if (books.isEmpty) return _EmptyShelf(onImport: _pickAndImport);
+                if (_filter.isNotEmpty)
+                  books.removeWhere((b) => !('${b.title} ${b.author}')
+                      .toLowerCase()
+                      .contains(_filter));
+                if (books.isEmpty) return const Center(child: Text('没有找到匹配的书'));
+                if (_sort == 1)
+                  books.sort((a, b) => b.importedAt.compareTo(a.importedAt));
+                if (_sort == 2)
+                  books.sort((a, b) => a.title.compareTo(b.title));
                 return ListView.separated(
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
                   itemCount: books.length,
